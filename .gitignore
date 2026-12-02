@@ -38,6 +38,7 @@ database/*.db
 .idea/
 .DS_Store
 Thumbs.db
+*.lnk
 
 # Testing & coverage
 .pytest_cache/
