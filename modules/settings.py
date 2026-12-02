@@ -1,4 +1,4 @@
-"""Settings & Workspace Configuration module for FinSight AI."""
+"""User-isolated Settings, Profile, Security, and Diagnostics module for FinSight AI."""
 
 from __future__ import annotations
 
@@ -7,11 +7,14 @@ from datetime import date
 import streamlit as st
 
 from database.db import (
+    change_user_password,
     get_all_settings,
     get_database_info,
-    reset_to_sample_data,
+    get_user_by_id,
     set_setting,
+    update_user_profile,
 )
+from utils.auth import get_current_user_id, logout_user
 from utils.helpers import CURRENCY_MAP, DATE_FORMAT_OPTIONS, format_currency
 from utils.styling import (
     CYAN,
@@ -24,28 +27,59 @@ from utils.styling import (
 )
 
 
-def render_settings() -> None:
-    """Render the Application Settings and Database Diagnostics page."""
-    settings = get_all_settings()
-    db_info = get_database_info()
+def render_settings(user_id: int | None = None) -> None:
+    """Render the authenticated user's Profile, Preferences, Account Security, and Storage page."""
+    uid = user_id or get_current_user_id()
+    if not uid:
+        st.warning("Please sign in to manage your settings.")
+        return
+
+    user_profile = get_user_by_id(uid)
+    settings = get_all_settings(uid)
+    db_info = get_database_info(uid)
 
     current_currency = settings.get("currency", "USD")
     current_date_fmt = settings.get("date_format", "%Y-%m-%d")
-    current_budget = float(settings.get("monthly_budget", "4200.00") or 4200.00)
+    current_budget = float(settings.get("monthly_budget", "0.00") or 0.0)
     current_threshold = int(float(settings.get("budget_alert_threshold", "85") or 85))
 
     render_page_header(
-        "Settings & System Preferences",
-        "Configure display currency, date formatting, budget alerts, and inspect SQLite health.",
-        badge="Persistent Configuration",
+        "Settings & Account Preferences",
+        "Manage your profile, currency preference, password security, session, and storage status.",
+        badge=db_info["backend_label"],
     )
 
-    col_prefs, col_info = st.columns([1.25, 1])
+    col_prefs, col_account = st.columns([1.2, 1])
 
     with col_prefs:
         render_section_title(
-            "Display & Budget Preferences",
-            "Changes save to SQLite and apply immediately across every page.",
+            "Profile Information",
+            "Update your display name across your personal workspace.",
+        )
+        profile_name = user_profile["name"] if user_profile else ""
+        profile_email = user_profile["email"] if user_profile else ""
+        joined_date = (
+            str(user_profile["created_at"])[:10] if user_profile and user_profile.get("created_at") else "-"
+        )
+
+        with st.form("profile_update_form"):
+            new_name = st.text_input("Full Name", value=profile_name, max_chars=80)
+            st.text_input("Email Address (Account ID)", value=profile_email, disabled=True)
+            st.caption(f"Account Member Since: `{joined_date}`")
+            if st.form_submit_button("Update Profile", type="primary"):
+                try:
+                    update_user_profile(uid, new_name)
+                    if "auth_user" in st.session_state and isinstance(st.session_state["auth_user"], dict):
+                        st.session_state["auth_user"]["name"] = " ".join(new_name.strip().split())
+                    st.success("Profile updated successfully.")
+                    st.rerun()
+                except ValueError as exc:
+                    st.error(str(exc))
+
+        st.markdown("<div style='height:0.6rem;'></div>", unsafe_allow_html=True)
+        render_section_title(
+            "Currency & Display Preferences",
+            "Applied consistently across your dashboard, analytics, budgets, and reports.",
         )
 
         currency_codes = list(CURRENCY_MAP.keys())
@@ -69,9 +103,9 @@ def render_settings() -> None:
             )
             selected_budget = st.number_input(
                 f"Default Monthly Overall Budget ({selected_currency})",
-                min_value=1.0,
+                min_value=0.0,
                 step=100.0,
-                value=max(current_budget, 1.0),
+                value=max(current_budget, 0.0),
                 format="%.2f",
             )
             selected_threshold = st.slider(
@@ -79,15 +113,14 @@ def render_settings() -> None:
                 min_value=50,
                 max_value=100,
                 value=min(max(current_threshold, 50), 100),
-                help="Categories reaching this percentage of their monthly limit are flagged as Near Limit.",
             )
 
             if st.form_submit_button("Save Preferences", type="primary"):
-                set_setting("currency", selected_currency)
-                set_setting("date_format", selected_date_fmt)
-                set_setting("monthly_budget", f"{selected_budget:.2f}")
-                set_setting("budget_alert_threshold", str(selected_threshold))
-                st.success("Application preferences saved successfully.")
+                set_setting(uid, "currency", selected_currency)
+                set_setting(uid, "date_format", selected_date_fmt)
+                set_setting(uid, "monthly_budget", f"{selected_budget:.2f}")
+                set_setting(uid, "budget_alert_threshold", str(selected_threshold))
+                st.success("Preferences saved to your account.")
                 st.rerun()
 
         st.markdown(
@@ -99,36 +132,40 @@ def render_settings() -> None:
             unsafe_allow_html=True,
         )
 
-    with col_info:
-        render_section_title("Application Information", "Platform architecture and runtime stack.")
-        st.markdown(
-            """
-            <div class="fs-card">
-                <div style="font-weight:700;font-size:1.05rem;margin-bottom:0.4rem;">
-                    FinSight AI — Intelligent Financial Analytics
-                </div>
-                <div style="color:#94A3B8;font-size:0.86rem;line-height:1.6;">
-                    <strong>Release:</strong> v1.0.0 Commercial SaaS Edition<br>
-                    <strong>Stack:</strong> Python &bull; Streamlit &bull; Pandas &bull; NumPy &bull; Plotly &bull; SQLite<br>
-                    <strong>Insight Engine:</strong> Rule-Based Statistical Intelligence (LLM-ready interface)<br>
-                    <strong>Storage Mode:</strong> Local persistent SQLite with parameterized queries
-                </div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
+    with col_account:
+        render_section_title("Account Security & Session", "Update your password or sign out securely.")
+        with st.form("change_password_form", clear_on_submit=True):
+            cur_pw = st.text_input("Current Password", type="password")
+            new_pw = st.text_input(
+                "New Password",
+                type="password",
+                placeholder="Min 8 chars, letters & numbers",
+            )
+            conf_pw = st.text_input("Confirm New Password", type="password")
+            if st.form_submit_button("Update Password"):
+                try:
+                    change_user_password(uid, cur_pw, new_pw, conf_pw)
+                    st.success("Password updated successfully.")
+                except ValueError as exc:
+                    st.error(str(exc))
 
-        render_section_title("Database Diagnostics", "Live SQLite storage telemetry.")
+        st.markdown("<div style='height:0.5rem;'></div>", unsafe_allow_html=True)
+        if st.button("Sign Out of FinSight AI", type="secondary", width="stretch", key="settings_logout_btn"):
+            logout_user()
+            st.rerun()
+
+        st.markdown("<div style='height:0.8rem;'></div>", unsafe_allow_html=True)
+        render_section_title("Your Account Storage Telemetry", "Scoped strictly to your user ID.")
         d1, d2 = st.columns(2)
         with d1:
             render_kpi_card(
-                "Transactions",
+                "Your Transactions",
                 str(db_info["transaction_count"]),
                 accent_color=ELECTRIC_BLUE,
             )
         with d2:
             render_kpi_card(
-                "Budgets",
+                "Your Budgets",
                 str(db_info["budget_count"]),
                 accent_color=VIOLET,
             )
@@ -138,8 +175,10 @@ def render_settings() -> None:
         d3, d4 = st.columns(2)
         with d3:
             render_kpi_card(
-                "Database Size",
-                f"{db_info['size_kb']} KB",
+                "Backend Mode",
+                "PostgreSQL" if db_info["is_production"] else "SQLite Dev",
+                delta_text="Persistent Cloud" if db_info["is_production"] else "Local Dev Mode",
+                delta_tone="positive" if db_info["is_production"] else "warning",
                 accent_color=CYAN,
             )
         with d4:
@@ -155,17 +194,9 @@ def render_settings() -> None:
                 accent_color=EMERALD,
             )
 
-        st.caption(f"SQLite File Location: `{db_info['db_path']}`")
-
-        with st.expander("Demo Data Maintenance"):
+        if not db_info["is_production"]:
             st.warning(
-                "Restoring sample data replaces all current transactions and category budgets with the default 6-month demonstration dataset."
+                "Running in **Local SQLite Development Mode**. Do not rely on local ephemeral SQLite "
+                "for public multi-user production hosting on Streamlit Community Cloud; configure "
+                "`DATABASE_URL` with **Supabase PostgreSQL** in Streamlit Secrets."
             )
-            confirm_reset = st.checkbox(
-                "I understand this will overwrite my current transactions and budgets.",
-                key="confirm_demo_reset",
-            )
-            if st.button("Restore Default Sample Data", disabled=not confirm_reset):
-                reset_to_sample_data()
-                st.success("Default sample dataset restored.")
-                st.rerun()

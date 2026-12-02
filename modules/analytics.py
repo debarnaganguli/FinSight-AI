@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date
 
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
 from database.db import fetch_transactions_df, get_all_settings
+from utils.auth import get_current_user_id
 from utils.calculations import (
     compute_category_breakdown,
     compute_daily_spending_trend,
@@ -32,20 +33,29 @@ from utils.styling import (
 )
 
 
-def render_analytics() -> None:
-    """Render the deep-dive Financial Analytics workspace."""
-    settings = get_all_settings()
+def render_analytics(user_id: int | None = None) -> None:
+    """Render the authenticated user's deep-dive Financial Analytics workspace."""
+    uid = user_id or get_current_user_id()
+    if not uid:
+        st.warning("Please sign in to view your financial analytics.")
+        return
+
+    settings = get_all_settings(uid)
     currency = settings.get("currency", "USD")
 
     render_page_header(
         "Financial Analytics",
-        "Deep-dive income vs. expense comparisons, category drivers, and behavioral patterns.",
+        "Deep-dive income vs. expense comparisons, category drivers, spending trends, and historical comparisons.",
         badge="Dynamic Pandas Engine",
     )
 
-    all_df = fetch_transactions_df()
+    all_df = fetch_transactions_df(uid)
     if all_df.empty:
-        st.info("No transactions found. Add records in Transactions to generate analytics.")
+        st.info(
+            "Insufficient data for analytics. Welcome to FinSight AI — add your first income and "
+            "expense transactions in the **Transactions** section to unlock monthly spending analysis, "
+            "category distributions, and historical comparisons."
+        )
         return
 
     min_date = date.fromisoformat(str(all_df["date"].min())[:10])
@@ -70,7 +80,7 @@ def render_analytics() -> None:
         st.error("Start date must be on or before End date.")
         return
 
-    df = fetch_transactions_df(start_date=start_date, end_date=end_date)
+    df = fetch_transactions_df(uid, start_date=start_date, end_date=end_date)
     if selected_cats:
         df = df[df["category"].isin(selected_cats)].copy()
 
@@ -126,7 +136,7 @@ def render_analytics() -> None:
 
     st.markdown("<div style='height:1.1rem;'></div>", unsafe_allow_html=True)
 
-    # Section 1: Income vs Expense Comparison & Savings Rate
+    # Section 1: Income vs Expense Comparison & Category Distribution
     col1, col2 = st.columns([1.3, 1])
 
     with col1:
@@ -191,13 +201,14 @@ def render_analytics() -> None:
             )
             st.plotly_chart(fig_cat, width="stretch")
         else:
-            st.info("No expense transactions in selected filter to display category breakdown.")
+            render_section_title("Category-Wise Spending Breakdown", "No expense data")
+            st.info("Add expense transactions to visualize category-wise spending.")
 
-    # Section 2: Daily Spending Velocity & Monthly Category Heatmap/Trend
+    # Section 2: Daily Spending Velocity & Day-of-Week Analysis
     vel_col, dow_col = st.columns([1.3, 1])
 
     with vel_col:
-        if not daily_df.empty:
+        if not daily_df.empty and len(daily_df) >= 2:
             fig_daily = go.Figure()
             fig_daily.add_trace(
                 go.Bar(
@@ -219,7 +230,8 @@ def render_analytics() -> None:
             apply_plotly_theme(fig_daily, title="Daily Spending Velocity & 7-Day Rolling Average", height=350)
             st.plotly_chart(fig_daily, width="stretch")
         else:
-            st.info("No daily expense points available.")
+            render_section_title("Daily Spending Velocity", "Needs multi-day expense history")
+            st.info("Record expenses across at least 2 different days to view daily spending trends.")
 
     with dow_col:
         exp_only = df[df["type"] == "Expense"].copy()
@@ -261,9 +273,10 @@ def render_analytics() -> None:
             )
             st.plotly_chart(fig_dow, width="stretch")
         else:
-            st.info("No expenses available for day-of-week analysis.")
+            render_section_title("Spending by Day of Week", "No expense data")
+            st.info("Add expense transactions to analyze weekday vs. weekend habits.")
 
-    # Section 3: Payment Methods & Category Details Table
+    # Section 3: Historical Comparison & Payment Methods
     pm_col, tbl_col = st.columns([1, 1.35])
 
     with pm_col:
@@ -282,7 +295,8 @@ def render_analytics() -> None:
             apply_plotly_theme(fig_pm, title="Payment Method Distribution (Expenses)", height=340)
             st.plotly_chart(fig_pm, width="stretch")
         else:
-            st.info("No payment method data for expenses.")
+            render_section_title("Payment Method Distribution", "No expense data")
+            st.info("Add expense transactions to view payment method shares.")
 
     with tbl_col:
         render_section_title(
@@ -300,6 +314,8 @@ def render_analytics() -> None:
                 }
             )
             st.dataframe(cat_disp, width="stretch", hide_index=True)
+        else:
+            st.caption("No expense categories recorded in the selected filter.")
 
         if not income_cats.empty:
             with st.expander("View Income Source Breakdown"):
@@ -313,22 +329,26 @@ def render_analytics() -> None:
                 )
                 st.dataframe(inc_disp, width="stretch", hide_index=True)
 
-    # Section 4: Comprehensive Financial Summary Table
+    # Section 4: Historical Monthly Financial Summary Table
     render_section_title(
-        "Monthly Financial Summary Table",
-        f"Overall period totals — Income: {format_currency(kpis['total_income'], currency)} | "
+        "Historical Monthly Summary",
+        f"Period totals — Income: {format_currency(kpis['total_income'], currency)} | "
         f"Expenses: {format_currency(kpis['total_expenses'], currency)} | "
-        f"Net Savings: {format_currency(kpis['total_savings'], currency)}",
+        f"Net Balance: {format_currency(kpis['total_savings'], currency)}",
     )
+    if len(monthly_df) < 2:
+        st.caption(
+            "Showing your current month summary. Add transactions across multiple months for multi-month historical comparisons."
+        )
     ms_disp = pd.DataFrame(
         {
             "Month": monthly_df["month_label"],
             "Transactions": monthly_df["tx_count"],
             "Income": monthly_df["income"].apply(lambda v: format_currency(v, currency)),
             "Expenses": monthly_df["expenses"].apply(lambda v: format_currency(v, currency)),
-            "Net Savings": monthly_df["savings"].apply(lambda v: format_currency(v, currency)),
+            "Net Balance": monthly_df["savings"].apply(lambda v: format_currency(v, currency)),
             "Savings Rate": monthly_df["savings_rate"].apply(lambda v: format_percentage(v, 1)),
-            "Cumulative Savings": monthly_df["cumulative_savings"].apply(
+            "Cumulative Balance": monthly_df["cumulative_savings"].apply(
                 lambda v: format_currency(v, currency)
             ),
         }

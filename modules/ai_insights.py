@@ -1,7 +1,7 @@
 """AI Financial Insights module for FinSight AI.
 
 Implements a modular rule-based insight engine backed by Pandas and NumPy,
-structured with an extensible provider interface for future LLM integration.
+generating observations exclusively from the authenticated user's real records.
 """
 
 from __future__ import annotations
@@ -9,13 +9,13 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import date
-from typing import Any
 
 import numpy as np
 import pandas as pd
 import streamlit as st
 
 from database.db import fetch_budgets_df, fetch_transactions_df, get_all_settings
+from utils.auth import get_current_user_id
 from utils.calculations import (
     compute_budget_status,
     compute_category_breakdown,
@@ -76,12 +76,13 @@ class RuleBasedInsightProvider(BaseInsightProvider):
             return [
                 FinancialInsight(
                     id="empty-data",
-                    title="No Transaction History Yet",
+                    title="Add Transactions to Unlock AI Insights",
                     message=(
-                        "Add income and expense records in the Transactions section to "
-                        "unlock spending pattern analysis, anomaly checks, and budget alerts."
+                        "Your personal ledger is currently empty. Record your own income and "
+                        "expense transactions in the Transactions tab to generate spending pattern "
+                        "analysis, anomaly alerts, and savings insights."
                     ),
-                    category_tag="Onboarding",
+                    category_tag="Getting Started",
                     severity="info",
                 )
             ]
@@ -100,8 +101,8 @@ class RuleBasedInsightProvider(BaseInsightProvider):
                     title=f"Top Expense Driver: {top_cat['category']}",
                     message=(
                         f"{top_cat['category']} accounts for {top_cat['share_pct']:.1f}% "
-                        f"of total recorded expenses ({format_currency(top_cat['amount'], currency)} "
-                        f"across {int(top_cat['tx_count'])} transactions)."
+                        f"of your recorded expenses ({format_currency(top_cat['amount'], currency)} "
+                        f"across {int(top_cat['tx_count'])} transaction(s))."
                     ),
                     category_tag="Spending Mix",
                     severity="info",
@@ -151,7 +152,7 @@ class RuleBasedInsightProvider(BaseInsightProvider):
         if kpis["total_income"] > 0:
             if savings_rate >= 25.0:
                 sav_sev = "positive"
-                sav_note = "This reflects a strong surplus relative to recorded income."
+                sav_note = "This reflects a strong surplus relative to your recorded income."
             elif savings_rate >= 10.0:
                 sav_sev = "info"
                 sav_note = "Positive net savings observed; trimming discretionary peaks could expand this buffer."
@@ -167,7 +168,7 @@ class RuleBasedInsightProvider(BaseInsightProvider):
                     id="savings-performance",
                     title=f"Savings Rate at {savings_rate:.1f}%",
                     message=(
-                        f"Cumulative net savings stand at {format_currency(total_savings, currency)} "
+                        f"Your cumulative net balance is {format_currency(total_savings, currency)} "
                         f"on {format_currency(kpis['total_income'], currency)} total income. {sav_note}"
                     ),
                     category_tag="Savings Health",
@@ -176,7 +177,7 @@ class RuleBasedInsightProvider(BaseInsightProvider):
                 )
             )
 
-        # 5. Budget overspending & near-limit warnings (latest active month or current month)
+        # 5. Budget overspending & near-limit warnings
         target_month = (
             str(monthly.iloc[-1]["month_key"])
             if not monthly.empty
@@ -197,7 +198,7 @@ class RuleBasedInsightProvider(BaseInsightProvider):
                     id="overall-budget-alert",
                     title=f"Overall Monthly Budget {overall_b['status']}",
                     message=(
-                        f"For {target_month}, total spending is "
+                        f"For {target_month}, your spending is "
                         f"{format_currency(overall_b['actual_spent'], currency)} against a "
                         f"{format_currency(overall_b['budget_limit'], currency)} monthly target "
                         f"({overall_b['utilization_pct']:.1f}% utilized)."
@@ -243,7 +244,7 @@ class RuleBasedInsightProvider(BaseInsightProvider):
                         title="Discretionary Spend Optimization Opportunity",
                         message=(
                             f"Discretionary categories ({', '.join(disc['category'].head(3))}) represent "
-                            f"{disc_share:.1f}% of expenses ({format_currency(disc_total, currency)}), led by "
+                            f"{disc_share:.1f}% of your expenses ({format_currency(disc_total, currency)}), led by "
                             f"{top_disc['category']}. A 15% trim across discretionary items would retain "
                             f"roughly {format_currency(potential_15, currency)} in additional cash flow."
                         ),
@@ -363,24 +364,42 @@ def get_financial_insights(
     return active_provider.generate_insights(transactions_df, budgets_df, settings)
 
 
-def render_ai_insights() -> None:
-    """Render the AI Financial Insights page."""
-    settings = get_all_settings()
+def render_ai_insights(user_id: int | None = None) -> None:
+    """Render the authenticated user's AI Financial Insights page."""
+    uid = user_id or get_current_user_id()
+    if not uid:
+        st.warning("Please sign in to view your personal financial insights.")
+        return
+
+    settings = get_all_settings(uid)
     currency = settings.get("currency", "USD")
-    transactions_df = fetch_transactions_df()
-    budgets_df = fetch_budgets_df()
+    transactions_df = fetch_transactions_df(uid)
+    budgets_df = fetch_budgets_df(uid)
 
     render_page_header(
         "AI Financial Insights",
-        "Automated pattern detection, spending anomaly checks, and cash-flow observations.",
+        "Automated pattern detection, spending anomaly checks, and cash-flow observations from your records.",
         badge="Rule-Based Intelligence Engine",
     )
 
+    if transactions_df.empty:
+        st.info(
+            "You haven't recorded any transactions yet. Please add transactions in the **Transactions** "
+            "page first so FinSight AI can analyze your real spending patterns and cash flow."
+        )
+        return
+
     st.info(
         "**Methodology & Transparency:** Insights below are computed deterministically from your "
-        "recorded SQLite data using Pandas and NumPy statistical comparisons. They are historical "
+        "personal recorded data using Pandas and NumPy statistical comparisons. They are historical "
         "observations for personal awareness—not financial predictions or guaranteed investment advice."
     )
+
+    if len(transactions_df) < 3:
+        st.caption(
+            f"You currently have {len(transactions_df)} recorded transaction(s). Add more entries across "
+            "categories and months to unlock month-over-month deltas, anomaly checks, and trajectory analysis."
+        )
 
     insights = get_financial_insights(transactions_df, budgets_df, settings)
 
@@ -410,7 +429,7 @@ def render_ai_insights() -> None:
 
     render_section_title(
         "Generated Intelligence Feed",
-        "Observations update automatically as you add, edit, or delete transactions and budgets.",
+        "Observations update automatically as you add, edit, or delete your personal transactions and budgets.",
     )
 
     if not filtered_insights:
@@ -429,7 +448,7 @@ def render_ai_insights() -> None:
     if not expenses_df.empty:
         render_section_title(
             "Largest Individual Outflows",
-            "High-impact transactions that disproportionately affect monthly totals.",
+            "High-impact personal transactions that disproportionately affect your monthly totals.",
         )
         top_tx = expenses_df.nlargest(5, "amount")[
             ["date", "description", "category", "payment_method", "amount"]
@@ -442,7 +461,7 @@ def render_ai_insights() -> None:
         st.markdown(
             """
             The insight engine implements `BaseInsightProvider` in `modules/ai_insights.py`:
-            - **Current Provider (`RuleBasedInsightProvider`)**: Zero-dependency Pandas/NumPy statistical rules covering category dominance, MoM shifts, historical baseline anomaly spikes, savings health, budget utilization, discretionary optimization, and multi-month linear trends.
-            - **Future Extensibility**: A new `LLMInsightProvider` subclass can consume the same serialized KPI/monthly summary context without modifying `app.py`, `db.py`, or any UI views.
+            - **Current Provider (`RuleBasedInsightProvider`)**: Zero-dependency Pandas/NumPy statistical rules scoped strictly to your authenticated `user_id` records.
+            - **Future Extensibility**: A new `LLMInsightProvider` subclass can consume the same per-user serialized KPI/monthly summary context without modifying `app.py`, `db.py`, or any UI views.
             """
         )

@@ -1,7 +1,7 @@
-"""Transaction Management module for FinSight AI.
+"""Personal Transaction Management module for FinSight AI.
 
-Provides full CRUD (Add, View, Search, Filter, Edit, Delete) backed by SQLite
-with input validation and responsive fintech ledger layout.
+Provides user-isolated CRUD (Add, View, Search, Filter, Edit, Delete) and CSV
+export with strict input validation.
 """
 
 from __future__ import annotations
@@ -22,8 +22,14 @@ from database.db import (
     get_transaction_by_id,
     update_transaction,
 )
+from utils.auth import get_current_user_id
 from utils.calculations import compute_kpis
-from utils.helpers import format_currency, format_date_series, safe_unique_sorted
+from utils.helpers import (
+    dataframe_to_csv_bytes,
+    format_currency,
+    format_date_series,
+    safe_unique_sorted,
+)
 from utils.styling import (
     CYAN,
     ELECTRIC_BLUE,
@@ -43,142 +49,167 @@ def _category_options_for_type(tx_type: str, current_value: str | None = None) -
     return base
 
 
-def render_transactions() -> None:
-    """Render the Transaction Management workspace."""
-    settings = get_all_settings()
+def render_transactions(user_id: int | None = None) -> None:
+    """Render the authenticated user's Transaction Management workspace."""
+    uid = user_id or get_current_user_id()
+    if not uid:
+        st.warning("Please sign in to manage your transactions.")
+        return
+
+    settings = get_all_settings(uid)
     currency = settings.get("currency", "USD")
     date_format = settings.get("date_format", "%Y-%m-%d")
 
     render_page_header(
         "Transaction Management",
-        "Record inflows and outflows, filter your ledger, and update or remove entries.",
-        badge="SQLite Persistent Ledger",
+        "Record your personal inflows and outflows, filter history, edit entries, or export CSV.",
+        badge="Private User Ledger",
     )
 
-    all_df = fetch_transactions_df()
+    all_df = fetch_transactions_df(uid)
 
     tab_ledger, tab_add, tab_manage = st.tabs(
         ["Ledger & Search", "Add Transaction", "Edit / Delete Transaction"]
     )
 
     # ------------------------------------------------------------------
-    # TAB 1: LEDGER, SEARCH & FILTERS
+    # TAB 1: LEDGER, SEARCH, FILTERS & EXPORT
     # ------------------------------------------------------------------
     with tab_ledger:
-        render_section_title("Filter & Search Transactions", "Combine search keywords with date, type, and category filters.")
-
         if all_df.empty:
-            min_date = date.today() - timedelta(days=90)
-            max_date = date.today()
+            st.info(
+                "Welcome to FinSight AI! Add your first transaction to get started. "
+                "Open the **Add Transaction** tab above to record an income or expense."
+            )
+            k1, k2, k3, k4 = st.columns(4)
+            with k1:
+                render_kpi_card("Matching Records", "0", accent_color=CYAN)
+            with k2:
+                render_kpi_card("Filtered Income", format_currency(0.0, currency), accent_color=ELECTRIC_BLUE)
+            with k3:
+                render_kpi_card("Filtered Expenses", format_currency(0.0, currency), accent_color=ROSE)
+            with k4:
+                render_kpi_card("Net Balance", format_currency(0.0, currency), accent_color=EMERALD)
         else:
+            render_section_title(
+                "Filter & Search Transactions",
+                "Combine search keywords with date, type, and category filters.",
+            )
+
             min_date = date.fromisoformat(str(all_df["date"].min())[:10])
             max_date = date.fromisoformat(str(all_df["date"].max())[:10])
 
-        f1, f2, f3, f4, f5 = st.columns([1.6, 1, 1, 1.1, 1.2])
-        with f1:
-            search_query = st.text_input(
-                "Search",
-                placeholder="Description, category, notes, payment...",
-                key="tx_search_query",
-            )
-        with f2:
-            start_date = st.date_input("From Date", value=min_date, key="tx_filter_start")
-        with f3:
-            end_date = st.date_input("To Date", value=max_date, key="tx_filter_end")
-        with f4:
-            filter_type = st.selectbox(
-                "Type", ["All", "Income", "Expense"], key="tx_filter_type"
-            )
-        with f5:
-            existing_cats = safe_unique_sorted(
-                all_df["category"].tolist() if not all_df.empty else []
-            )
-            available_cats = ["All"] + (
-                existing_cats if existing_cats else EXPENSE_CATEGORIES + INCOME_CATEGORIES
-            )
-            filter_category = st.selectbox(
-                "Category", available_cats, key="tx_filter_cat"
-            )
+            f1, f2, f3, f4, f5 = st.columns([1.6, 1, 1, 1.1, 1.2])
+            with f1:
+                search_query = st.text_input(
+                    "Search",
+                    placeholder="Description, category, notes, payment...",
+                    key="tx_search_query",
+                )
+            with f2:
+                start_date = st.date_input("From Date", value=min_date, key="tx_filter_start")
+            with f3:
+                end_date = st.date_input("To Date", value=max_date, key="tx_filter_end")
+            with f4:
+                filter_type = st.selectbox(
+                    "Type", ["All", "Income", "Expense"], key="tx_filter_type"
+                )
+            with f5:
+                existing_cats = safe_unique_sorted(all_df["category"].tolist())
+                available_cats = ["All"] + existing_cats
+                filter_category = st.selectbox(
+                    "Category", available_cats, key="tx_filter_cat"
+                )
 
-        if start_date > end_date:
-            st.error("Start date cannot be later than end date.")
-            filtered_df = pd.DataFrame(columns=all_df.columns)
-        else:
-            filtered_df = fetch_transactions_df(
-                start_date=start_date,
-                end_date=end_date,
-                tx_type=filter_type,
-                category=filter_category,
-                search_query=search_query,
-            )
+            if start_date > end_date:
+                st.error("Start date cannot be later than end date.")
+                filtered_df = pd.DataFrame(columns=all_df.columns)
+            else:
+                filtered_df = fetch_transactions_df(
+                    uid,
+                    start_date=start_date,
+                    end_date=end_date,
+                    tx_type=filter_type,
+                    category=filter_category,
+                    search_query=search_query,
+                )
 
-        filtered_kpis = compute_kpis(filtered_df)
-        k1, k2, k3, k4 = st.columns(4)
-        with k1:
-            render_kpi_card(
-                "Matching Records",
-                str(filtered_kpis["tx_count"]),
-                accent_color=CYAN,
-            )
-        with k2:
-            render_kpi_card(
-                "Filtered Income",
-                format_currency(filtered_kpis["total_income"], currency),
-                accent_color=ELECTRIC_BLUE,
-            )
-        with k3:
-            render_kpi_card(
-                "Filtered Expenses",
-                format_currency(filtered_kpis["total_expenses"], currency),
-                accent_color=ROSE,
-            )
-        with k4:
-            net_val = filtered_kpis["total_savings"]
-            render_kpi_card(
-                "Net Cash Flow",
-                format_currency(net_val, currency),
-                accent_color=EMERALD if net_val >= 0 else ROSE,
-            )
+            filtered_kpis = compute_kpis(filtered_df)
+            k1, k2, k3, k4 = st.columns(4)
+            with k1:
+                render_kpi_card(
+                    "Matching Records",
+                    str(filtered_kpis["tx_count"]),
+                    accent_color=CYAN,
+                )
+            with k2:
+                render_kpi_card(
+                    "Filtered Income",
+                    format_currency(filtered_kpis["total_income"], currency),
+                    accent_color=ELECTRIC_BLUE,
+                )
+            with k3:
+                render_kpi_card(
+                    "Filtered Expenses",
+                    format_currency(filtered_kpis["total_expenses"], currency),
+                    accent_color=ROSE,
+                )
+            with k4:
+                net_val = filtered_kpis["total_savings"]
+                render_kpi_card(
+                    "Net Balance",
+                    format_currency(net_val, currency),
+                    accent_color=EMERALD if net_val >= 0 else ROSE,
+                )
 
-        st.markdown("<div style='height:0.8rem;'></div>", unsafe_allow_html=True)
+            st.markdown("<div style='height:0.8rem;'></div>", unsafe_allow_html=True)
 
-        if filtered_df.empty:
-            st.info("No transactions match your current filters.")
-        else:
-            display_df = filtered_df.copy()
-            display_df["date"] = format_date_series(display_df["date"], date_format)
-            display_df["amount_fmt"] = display_df.apply(
-                lambda r: format_currency(
-                    r["amount"] if r["type"] == "Income" else -r["amount"],
-                    currency,
-                    show_sign=True,
-                ),
-                axis=1,
-            )
-            table_df = display_df[
-                [
-                    "id",
-                    "date",
-                    "description",
-                    "type",
-                    "category",
-                    "payment_method",
-                    "amount_fmt",
-                    "notes",
-                ]
-            ].rename(
-                columns={
-                    "id": "ID",
-                    "date": "Date",
-                    "description": "Description",
-                    "type": "Type",
-                    "category": "Category",
-                    "payment_method": "Payment Method",
-                    "amount_fmt": "Amount",
-                    "notes": "Notes",
-                }
-            )
-            st.dataframe(table_df, width="stretch", hide_index=True)
+            if filtered_df.empty:
+                st.info("No transactions match your current filters.")
+            else:
+                display_df = filtered_df.copy()
+                display_df["date"] = format_date_series(display_df["date"], date_format)
+                display_df["amount_fmt"] = display_df.apply(
+                    lambda r: format_currency(
+                        r["amount"] if r["type"] == "Income" else -r["amount"],
+                        currency,
+                        show_sign=True,
+                    ),
+                    axis=1,
+                )
+                table_df = display_df[
+                    [
+                        "id",
+                        "date",
+                        "description",
+                        "type",
+                        "category",
+                        "payment_method",
+                        "amount_fmt",
+                        "notes",
+                    ]
+                ].rename(
+                    columns={
+                        "id": "ID",
+                        "date": "Date",
+                        "description": "Description",
+                        "type": "Type",
+                        "category": "Category",
+                        "payment_method": "Payment Method",
+                        "amount_fmt": "Amount",
+                        "notes": "Notes",
+                    }
+                )
+                st.dataframe(table_df, width="stretch", hide_index=True)
+
+                export_df = filtered_df.copy()
+                export_df["currency"] = currency
+                st.download_button(
+                    label="Export Personal Transactions (CSV)",
+                    data=dataframe_to_csv_bytes(export_df),
+                    file_name=f"finsight_transactions_{date.today().isoformat()}.csv",
+                    mime="text/csv",
+                )
 
     # ------------------------------------------------------------------
     # TAB 2: ADD NEW TRANSACTION
@@ -186,7 +217,7 @@ def render_transactions() -> None:
     with tab_add:
         render_section_title(
             "Record New Transaction",
-            "All fields are validated before saving directly to SQLite.",
+            "Entries are validated and saved privately to your account.",
         )
 
         # Keep Type outside st.form so Category dropdown updates dynamically
@@ -203,8 +234,8 @@ def render_transactions() -> None:
             with c_left:
                 add_date = st.date_input("Date", value=date.today())
                 add_desc = st.text_input(
-                    "Description",
-                    placeholder="e.g., Whole Foods Market or Monthly Payroll",
+                    "Title / Description",
+                    placeholder="e.g., Grocery Shopping or Monthly Salary",
                     max_chars=160,
                 )
                 add_amount = st.number_input(
@@ -228,6 +259,7 @@ def render_transactions() -> None:
             if submitted:
                 try:
                     new_id = add_transaction(
+                        user_id=uid,
                         tx_date=add_date,
                         description=add_desc,
                         amount=add_amount,
@@ -236,7 +268,7 @@ def render_transactions() -> None:
                         payment_method=add_method,
                         notes=add_notes,
                     )
-                    st.success(f"Transaction #{new_id} saved successfully.")
+                    st.success(f"Transaction #{new_id} saved to your ledger.")
                     st.rerun()
                 except ValueError as exc:
                     st.error(f"Validation error: {exc}")
@@ -249,11 +281,11 @@ def render_transactions() -> None:
     with tab_manage:
         render_section_title(
             "Edit or Delete Transaction",
-            "Select a transaction by ID to modify its details or remove it permanently.",
+            "Select one of your transactions to update its details or remove it permanently.",
         )
 
         if all_df.empty:
-            st.info("No transactions available to edit or delete.")
+            st.info("No personal transactions yet. Add a transaction first to edit or delete it.")
             return
 
         option_map = {
@@ -270,7 +302,7 @@ def render_transactions() -> None:
             key="manage_tx_selector",
         )
 
-        record = get_transaction_by_id(selected_id)
+        record = get_transaction_by_id(uid, selected_id)
         if not record:
             st.warning("Selected transaction could not be loaded.")
             return
@@ -301,7 +333,7 @@ def render_transactions() -> None:
                     value=date.fromisoformat(str(record["date"])[:10]),
                 )
                 edit_desc = st.text_input(
-                    "Description",
+                    "Title / Description",
                     value=str(record["description"]),
                     max_chars=160,
                 )
@@ -326,6 +358,7 @@ def render_transactions() -> None:
             if save_btn:
                 try:
                     updated = update_transaction(
+                        user_id=uid,
                         transaction_id=selected_id,
                         tx_date=edit_date,
                         description=edit_desc,
@@ -339,7 +372,7 @@ def render_transactions() -> None:
                         st.success(f"Transaction #{selected_id} updated.")
                         st.rerun()
                     else:
-                        st.error("Transaction was not found for update.")
+                        st.error("Transaction was not found or access was denied.")
                 except ValueError as exc:
                     st.error(f"Validation error: {exc}")
                 except Exception as exc:
@@ -359,7 +392,7 @@ def render_transactions() -> None:
                 disabled=not confirm_del,
                 key=f"del_btn_{selected_id}",
             ):
-                if delete_transaction(selected_id):
+                if delete_transaction(uid, selected_id):
                     st.success(f"Transaction #{selected_id} deleted.")
                     st.rerun()
                 else:

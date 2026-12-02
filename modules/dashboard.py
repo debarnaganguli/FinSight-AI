@@ -10,6 +10,7 @@ import streamlit as st
 
 from database.db import fetch_budgets_df, fetch_transactions_df, get_all_settings
 from modules.ai_insights import get_financial_insights
+from utils.auth import get_current_user, get_current_user_id
 from utils.calculations import (
     compute_budget_status,
     compute_category_breakdown,
@@ -33,7 +34,7 @@ from utils.styling import (
 )
 
 
-def _filter_by_horizon(df, horizon: str):
+def _filter_by_horizon(df: pd.DataFrame, horizon: str) -> pd.DataFrame:
     """Filter transactions DataFrame according to selected dashboard horizon."""
     if df.empty or horizon == "All Time":
         return df
@@ -53,27 +54,35 @@ def _filter_by_horizon(df, horizon: str):
     return df[df["date"] >= start].copy()
 
 
-def render_dashboard() -> None:
-    """Render the main FinSight AI executive overview dashboard."""
-    settings = get_all_settings()
+def render_dashboard(user_id: int | None = None) -> None:
+    """Render the authenticated user's personal executive financial dashboard."""
+    uid = user_id or get_current_user_id()
+    if not uid:
+        st.warning("Please sign in to view your personal dashboard.")
+        return
+
+    user = get_current_user()
+    display_name = user["name"] if user else "Personal Workspace"
+
+    settings = get_all_settings(uid)
     currency = settings.get("currency", "USD")
     date_format = settings.get("date_format", "%Y-%m-%d")
     overall_budget = float(settings.get("monthly_budget", "0") or 0)
     alert_threshold = float(settings.get("budget_alert_threshold", "85") or 85)
 
-    all_transactions = fetch_transactions_df()
-    budgets_df = fetch_budgets_df()
+    all_transactions = fetch_transactions_df(uid)
+    budgets_df = fetch_budgets_df(uid)
 
     render_page_header(
         "Executive Financial Dashboard",
-        "Real-time overview of cash flow, savings velocity, budgets, and AI highlights.",
+        f"Personal cash flow, balance, budgets, and AI insights for {display_name}.",
         badge=f"Currency: {currency}",
     )
 
     col_spacer, col_horizon = st.columns([3, 1.2])
     with col_spacer:
         st.caption(
-            f"Showing live data from SQLite ({len(all_transactions)} total recorded transactions)."
+            f"Showing your personal records ({len(all_transactions)} total transactions)."
         )
     with col_horizon:
         horizon = st.selectbox(
@@ -88,14 +97,14 @@ def render_dashboard() -> None:
     monthly_df = compute_monthly_summary(df)
     category_df = compute_category_breakdown(df, tx_type="Expense")
 
-    # 1. Financial KPI Cards
+    # 1. Financial KPI Cards (always computed strictly from user's real records)
     c1, c2, c3, c4 = st.columns(4)
     with c1:
         render_kpi_card(
             "Total Income",
             format_currency(kpis["total_income"], currency),
             delta_text=f"{kpis['income_count']} inflows",
-            delta_tone="positive",
+            delta_tone="positive" if kpis["income_count"] > 0 else "neutral",
             accent_color=ELECTRIC_BLUE,
         )
     with c2:
@@ -107,29 +116,75 @@ def render_dashboard() -> None:
             accent_color=VIOLET,
         )
     with c3:
-        sav_val = kpis["total_savings"]
+        bal_val = kpis["total_savings"]
+        bal_tone = (
+            "neutral"
+            if kpis["tx_count"] == 0
+            else ("positive" if bal_val >= 0 else "negative")
+        )
+        bal_delta = (
+            "No activity yet"
+            if kpis["tx_count"] == 0
+            else ("Net Surplus" if bal_val >= 0 else "Net Deficit")
+        )
         render_kpi_card(
-            "Total Savings",
-            format_currency(sav_val, currency),
-            delta_text="Net Surplus" if sav_val >= 0 else "Net Deficit",
-            delta_tone="positive" if sav_val >= 0 else "negative",
-            accent_color=EMERALD if sav_val >= 0 else ROSE,
+            "Current Balance",
+            format_currency(bal_val, currency),
+            delta_text=bal_delta,
+            delta_tone=bal_tone,
+            accent_color=EMERALD if bal_val >= 0 else ROSE,
         )
     with c4:
         sr = kpis["savings_rate"]
-        sr_tone = "positive" if sr >= 20 else ("warning" if sr >= 5 else "negative")
+        if kpis["tx_count"] == 0 or kpis["total_income"] <= 0:
+            sr_tone = "neutral"
+            sr_text = "Awaiting income"
+        else:
+            sr_tone = "positive" if sr >= 20 else ("warning" if sr >= 5 else "negative")
+            sr_text = "Healthy buffer" if sr >= 20 else ("Moderate" if sr >= 5 else "Tight margin")
         render_kpi_card(
             "Savings Rate",
             format_percentage(sr, 1),
-            delta_text="Healthy buffer" if sr >= 20 else ("Moderate" if sr >= 5 else "Tight margin"),
+            delta_text=sr_text,
             delta_tone=sr_tone,
             accent_color=CYAN,
         )
 
     st.markdown("<div style='height:1.1rem;'></div>", unsafe_allow_html=True)
 
+    if all_transactions.empty:
+        st.markdown(
+            """
+            <div class="fs-card" style="padding:1.6rem 1.5rem;border-color:rgba(6,182,212,0.35);">
+                <div style="font-size:1.15rem;font-weight:700;color:#F8FAFC;margin-bottom:0.45rem;">
+                    Welcome to FinSight AI! Your personal workspace is ready.
+                </div>
+                <div style="color:#CBD5E1;font-size:0.93rem;line-height:1.6;">
+                    You currently have <strong>0 transactions</strong>. Open <strong>Transactions</strong>
+                    in the left sidebar to record your first income or expense entry. Once added, your
+                    monthly summaries, spending distribution charts, budget progress, and AI insights
+                    will update automatically using your real financial data.
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        e1, e2, e3 = st.columns(3)
+        with e1:
+            render_section_title("Monthly Income & Expenses", "Awaiting transactions")
+            st.info("Add transactions to display monthly cash-flow charts.")
+        with e2:
+            render_section_title("Spending Distribution", "Awaiting expenses")
+            st.info("Add expense transactions to visualize your spending breakdown.")
+        with e3:
+            render_section_title("Recent Transactions", "Ledger empty")
+            st.info("Your most recent personal entries will appear here.")
+        return
+
     if df.empty:
-        st.warning("No transactions found for the selected timeframe. Try expanding the timeframe or adding transactions.")
+        st.info(
+            f"No transactions recorded in the '{horizon}' timeframe. Select 'All Time' or add new transactions."
+        )
         return
 
     # 2. Primary Interactive Charts Row
@@ -161,11 +216,11 @@ def render_dashboard() -> None:
             go.Scatter(
                 x=monthly_df["month_label"],
                 y=monthly_df["savings"],
-                name="Net Savings",
+                name="Net Balance",
                 mode="lines+markers",
                 line={"color": CYAN, "width": 2.5},
                 marker={"size": 7, "color": CYAN},
-                hovertemplate="%{x}<br>Net Savings: %{y:,.2f}<extra></extra>",
+                hovertemplate="%{x}<br>Net Balance: %{y:,.2f}<extra></extra>",
             )
         )
         fig_ie.update_layout(barmode="group", bargap=0.28)
@@ -199,7 +254,8 @@ def render_dashboard() -> None:
             )
             st.plotly_chart(fig_cat, width="stretch")
         else:
-            st.info("No expense transactions in this timeframe to chart category distribution.")
+            render_section_title("Expense Category Distribution", "No expenses in timeframe")
+            st.info("Add expense transactions in this timeframe to chart spending distribution.")
 
     # 3. Secondary Trends Row: Savings Trends & Monthly Spending Trends
     trend_col1, trend_col2 = st.columns(2)
@@ -210,7 +266,7 @@ def render_dashboard() -> None:
             go.Scatter(
                 x=monthly_df["month_label"],
                 y=monthly_df["savings"],
-                name="Monthly Savings",
+                name="Monthly Net Savings",
                 mode="lines+markers",
                 fill="tozeroy",
                 fillcolor="rgba(6, 182, 212, 0.16)",
@@ -223,7 +279,7 @@ def render_dashboard() -> None:
             go.Scatter(
                 x=monthly_df["month_label"],
                 y=monthly_df["cumulative_savings"],
-                name="Cumulative Savings",
+                name="Cumulative Balance",
                 mode="lines+markers",
                 line={"color": EMERALD, "width": 2.5, "dash": "dot"},
                 marker={"size": 6},
@@ -262,7 +318,7 @@ def render_dashboard() -> None:
         )
         render_section_title(
             "Budget Status Overview",
-            f"Tracking {target_month} expenses against monthly limits.",
+            f"Tracking {target_month} expenses against your personal limits.",
         )
         budget_state = compute_budget_status(
             all_transactions,
@@ -292,13 +348,13 @@ def render_dashboard() -> None:
                     float(row["utilization_pct"]),
                     str(row["status"]),
                 )
-        else:
-            st.caption("No category budgets configured yet. Visit Budget Planner to add limits.")
+        elif ov["budget_limit"] <= 0:
+            st.caption("No budgets configured yet. Visit Budget Planner to create your spending limits.")
 
     with mid_right:
         render_section_title(
             "AI Financial Highlights",
-            "Key automated observations from your live financial ledger.",
+            "Automated observations generated strictly from your personal records.",
         )
         insights = get_financial_insights(all_transactions, budgets_df, settings)
         for ins in insights[:3]:
@@ -335,7 +391,7 @@ def render_dashboard() -> None:
                 "Month": ms["month_label"],
                 "Income": ms["income"].apply(lambda v: format_currency(v, currency)),
                 "Expenses": ms["expenses"].apply(lambda v: format_currency(v, currency)),
-                "Savings": ms["savings"].apply(lambda v: format_currency(v, currency)),
+                "Balance": ms["savings"].apply(lambda v: format_currency(v, currency)),
                 "Rate": ms["savings_rate"].apply(lambda v: format_percentage(v, 1)),
             }
         )

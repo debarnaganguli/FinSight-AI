@@ -1,14 +1,16 @@
-"""Reports & CSV Exports module for FinSight AI."""
+"""User-isolated Reports & Exports module for FinSight AI."""
 
 from __future__ import annotations
 
-from datetime import date, timedelta
+import json
+from datetime import date
 
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
 from database.db import fetch_transactions_df, get_all_settings
+from utils.auth import get_current_user, get_current_user_id
 from utils.calculations import (
     compute_category_breakdown,
     compute_kpis,
@@ -65,7 +67,7 @@ def build_financial_summary_df(
         {
             "Section": "Overview",
             "Period / Category": f"{start_date.isoformat()} to {end_date.isoformat()}",
-            "Metric": "Net Savings",
+            "Metric": "Net Balance",
             "Amount": round(float(kpis["total_savings"]), 2),
             "Currency": currency,
             "Share / Rate": f"{kpis['savings_rate']:.2f}%",
@@ -78,7 +80,7 @@ def build_financial_summary_df(
             {
                 "Section": "Monthly Breakdown",
                 "Period / Category": str(m["month_label"]),
-                "Metric": "Net Savings (Income - Expenses)",
+                "Metric": "Net Balance (Income - Expenses)",
                 "Amount": round(float(m["savings"]), 2),
                 "Currency": currency,
                 "Share / Rate": f"{float(m['savings_rate']):.2f}%",
@@ -124,21 +126,55 @@ def build_financial_summary_df(
     return pd.DataFrame(rows)
 
 
-def render_reports() -> None:
-    """Render the Financial Reports and CSV Export page."""
-    settings = get_all_settings()
+def build_json_report_bytes(
+    filtered_df: pd.DataFrame,
+    start_date: date,
+    end_date: date,
+    currency: str,
+    owner_name: str,
+) -> bytes:
+    """Serialize the authenticated user's report payload to formatted JSON bytes."""
+    kpis = compute_kpis(filtered_df)
+    monthly_df = compute_monthly_summary(filtered_df)
+    cat_df = compute_category_breakdown(filtered_df, tx_type="Expense")
+
+    payload = {
+        "report_owner": owner_name,
+        "currency": currency,
+        "period": {"start": start_date.isoformat(), "end": end_date.isoformat()},
+        "overview_kpis": kpis,
+        "monthly_summary": monthly_df.to_dict(orient="records"),
+        "expense_categories": cat_df.to_dict(orient="records"),
+        "transactions": filtered_df.to_dict(orient="records"),
+    }
+    return json.dumps(payload, indent=2).encode("utf-8")
+
+
+def render_reports(user_id: int | None = None) -> None:
+    """Render the authenticated user's Financial Reports and Export page."""
+    uid = user_id or get_current_user_id()
+    if not uid:
+        st.warning("Please sign in to generate your financial reports.")
+        return
+
+    user = get_current_user()
+    owner_name = user["name"] if user else f"User #{uid}"
+    settings = get_all_settings(uid)
     currency = settings.get("currency", "USD")
     date_format = settings.get("date_format", "%Y-%m-%d")
 
     render_page_header(
-        "Reports & CSV Exports",
-        "Generate period financial statements, review category totals, and export clean CSV files.",
-        badge="Audit-Ready Exports",
+        "Reports & Exports",
+        "Generate personal period financial statements and download clean CSV or JSON files.",
+        badge="Private Audit-Ready Exports",
     )
 
-    all_df = fetch_transactions_df()
+    all_df = fetch_transactions_df(uid)
     if all_df.empty:
-        st.info("No transactions available to report. Add records in the Transactions section first.")
+        st.info(
+            "No personal transactions available to report yet. Add records in the **Transactions** "
+            "section first to generate downloadable CSV and JSON statements."
+        )
         return
 
     min_date = date.fromisoformat(str(all_df["date"].min())[:10])
@@ -162,6 +198,7 @@ def render_reports() -> None:
         return
 
     filtered_df = fetch_transactions_df(
+        uid,
         start_date=start_date,
         end_date=end_date,
         tx_type=tx_type_filter,
@@ -195,7 +232,7 @@ def render_reports() -> None:
         )
     with r3:
         render_kpi_card(
-            "Period Net Savings",
+            "Period Net Balance",
             format_currency(kpis["total_savings"], currency),
             delta_text=f"Savings rate: {format_percentage(kpis['savings_rate'], 1)}",
             delta_tone="positive" if kpis["total_savings"] >= 0 else "negative",
@@ -214,9 +251,9 @@ def render_reports() -> None:
     # Download Buttons Row
     render_section_title(
         "Download Financial Reports",
-        "CSV files are UTF-8 BOM encoded for direct compatibility with Excel, Google Sheets, and BI tools.",
+        "All exports are generated strictly from your authenticated account records.",
     )
-    dl_col1, dl_col2, _ = st.columns([1.2, 1.2, 1.6])
+    dl_col1, dl_col2, dl_col3 = st.columns(3)
 
     tx_export_df = filtered_df.copy()
     tx_export_df["currency"] = currency
@@ -238,6 +275,16 @@ def render_reports() -> None:
             data=dataframe_to_csv_bytes(summary_export_df),
             file_name=f"finsight_summary_{start_date.isoformat()}_to_{end_date.isoformat()}.csv",
             mime="text/csv",
+            width="stretch",
+        )
+    with dl_col3:
+        st.download_button(
+            label="Download Full Report JSON",
+            data=build_json_report_bytes(
+                filtered_df, start_date, end_date, currency, owner_name
+            ),
+            file_name=f"finsight_report_{start_date.isoformat()}_to_{end_date.isoformat()}.json",
+            mime="application/json",
             width="stretch",
         )
 
