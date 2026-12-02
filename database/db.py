@@ -1,7 +1,11 @@
-"""SQLite database layer for FinSight AI.
+"""Multi-user database layer for FinSight AI.
 
-Handles schema creation, parameterized CRUD operations for transactions,
-budgets, and user settings, plus one-time realistic sample data seeding.
+Supports persistent Supabase PostgreSQL (via DATABASE_URL in Streamlit Secrets
+or environment variables) for production cloud deployment, with an automatic
+local SQLite safe development fallback when no external database is configured.
+
+All user data (transactions, budgets, settings) is strictly isolated by user_id
+and never seeded with artificial demo records.
 """
 
 from __future__ import annotations
@@ -9,10 +13,18 @@ from __future__ import annotations
 import os
 import sqlite3
 from contextlib import contextmanager
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from typing import Any, Iterator
 
 import pandas as pd
+
+from utils.auth import (
+    hash_password,
+    validate_email,
+    validate_name,
+    validate_password_strength,
+    verify_password,
+)
 
 DEFAULT_DB_PATH = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "finsight.db"
@@ -55,7 +67,7 @@ PAYMENT_METHODS = [
 DEFAULT_SETTINGS: dict[str, str] = {
     "currency": "USD",
     "date_format": "%Y-%m-%d",
-    "monthly_budget": "4200.00",
+    "monthly_budget": "0.00",
     "budget_alert_threshold": "85",
 }
 
@@ -64,9 +76,156 @@ class DatabaseError(Exception):
     """Raised when a database operation fails or receives invalid input."""
 
 
+def _resolve_postgres_url() -> str | None:
+    """Resolve an external PostgreSQL connection URI from env or Streamlit Secrets."""
+    for env_key in ("DATABASE_URL", "SUPABASE_DB_URL", "POSTGRES_URL"):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            return val
+
+    try:
+        import streamlit as st
+
+        secrets = st.secrets
+        for key in ("DATABASE_URL", "SUPABASE_DB_URL", "POSTGRES_URL"):
+            if key in secrets and str(secrets[key]).strip():
+                return str(secrets[key]).strip()
+        for section in ("postgres", "database", "supabase"):
+            if section in secrets:
+                sec = secrets[section]
+                if hasattr(sec, "get") and sec.get("url"):
+                    return str(sec["url"]).strip()
+    except Exception:
+        # Streamlit secrets may be absent in CLI/test contexts
+        return None
+
+    return None
+
+
+def _is_postgres_driver_available() -> bool:
+    """Return True if psycopg (v3) is installed."""
+    try:
+        import psycopg  # noqa: F401
+
+        return True
+    except ImportError:
+        return False
+
+
+def get_backend_status(db_path: str = DEFAULT_DB_PATH) -> dict[str, Any]:
+    """Describe the active storage backend without exposing sensitive credentials."""
+    if db_path != DEFAULT_DB_PATH:
+        return {
+            "backend": "sqlite",
+            "label": "SQLite (Isolated Test DB)",
+            "is_production": False,
+            "configured_external_url": False,
+            "driver_installed": _is_postgres_driver_available(),
+        }
+
+    pg_url = _resolve_postgres_url()
+    driver_ok = _is_postgres_driver_available()
+    if pg_url and driver_ok:
+        return {
+            "backend": "postgresql",
+            "label": "Supabase PostgreSQL (Production)",
+            "is_production": True,
+            "configured_external_url": True,
+            "driver_installed": True,
+        }
+
+    return {
+        "backend": "sqlite",
+        "label": "Local SQLite (Development Mode)",
+        "is_production": False,
+        "configured_external_url": bool(pg_url),
+        "driver_installed": driver_ok,
+    }
+
+
+def _should_use_postgres(db_path: str) -> bool:
+    return get_backend_status(db_path)["backend"] == "postgresql"
+
+
+def _require_user_id(user_id: int | None) -> int:
+    """Ensure every user-scoped operation carries a valid positive user_id."""
+    try:
+        uid = int(user_id)  # type: ignore[arg-type]
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Valid authenticated user_id is required.") from exc
+    if uid <= 0:
+        raise ValueError("Valid authenticated user_id is required.")
+    return uid
+
+
+def _adapt_sql(sql: str, is_pg: bool) -> str:
+    """Convert SQLite '?' placeholders to psycopg '%s' placeholders when on Postgres."""
+    return sql.replace("?", "%s") if is_pg else sql
+
+
+def _query_all(
+    conn: Any, is_pg: bool, sql: str, params: tuple[Any, ...] | list[Any] = ()
+) -> list[dict[str, Any]]:
+    cur = conn.execute(_adapt_sql(sql, is_pg), tuple(params))
+    rows = cur.fetchall()
+    return [dict(r) for r in rows]
+
+
+def _query_one(
+    conn: Any, is_pg: bool, sql: str, params: tuple[Any, ...] | list[Any] = ()
+) -> dict[str, Any] | None:
+    cur = conn.execute(_adapt_sql(sql, is_pg), tuple(params))
+    row = cur.fetchone()
+    return dict(row) if row is not None else None
+
+
+def _execute(
+    conn: Any, is_pg: bool, sql: str, params: tuple[Any, ...] | list[Any] = ()
+) -> int:
+    cur = conn.execute(_adapt_sql(sql, is_pg), tuple(params))
+    return int(cur.rowcount or 0)
+
+
+def _insert_returning_id(
+    conn: Any, is_pg: bool, sql: str, params: tuple[Any, ...] | list[Any] = ()
+) -> int:
+    if is_pg:
+        pg_sql = _adapt_sql(sql.rstrip().rstrip(";"), True) + " RETURNING id;"
+        row = conn.execute(pg_sql, tuple(params)).fetchone()
+        return int(row["id"])
+    cur = conn.execute(sql, tuple(params))
+    return int(cur.lastrowid)
+
+
 @contextmanager
-def get_connection(db_path: str = DEFAULT_DB_PATH) -> Iterator[sqlite3.Connection]:
-    """Yield a configured SQLite connection with row factory and foreign keys."""
+def get_connection(
+    db_path: str = DEFAULT_DB_PATH,
+) -> Iterator[tuple[Any, bool]]:
+    """Yield `(connection, is_postgres)` with automatic commit/rollback."""
+    if _should_use_postgres(db_path):
+        import psycopg
+        from psycopg.rows import dict_row
+
+        pg_url = _resolve_postgres_url()
+        if not pg_url:
+            raise DatabaseError("PostgreSQL connection URL is not configured.")
+        try:
+            conn = psycopg.connect(pg_url, row_factory=dict_row)
+        except Exception as exc:
+            raise DatabaseError(f"PostgreSQL connection failed: {exc}") from exc
+
+        try:
+            yield conn, True
+            conn.commit()
+        except Exception as exc:
+            conn.rollback()
+            if isinstance(exc, (DatabaseError, ValueError)):
+                raise
+            raise DatabaseError(f"PostgreSQL operation failed: {exc}") from exc
+        finally:
+            conn.close()
+        return
+
     parent_dir = os.path.dirname(os.path.abspath(db_path))
     if parent_dir:
         os.makedirs(parent_dir, exist_ok=True)
@@ -74,8 +233,11 @@ def get_connection(db_path: str = DEFAULT_DB_PATH) -> Iterator[sqlite3.Connectio
     conn.row_factory = sqlite3.Row
     try:
         conn.execute("PRAGMA foreign_keys = ON;")
-        yield conn
+        yield conn, False
         conn.commit()
+    except sqlite3.IntegrityError:
+        conn.rollback()
+        raise
     except sqlite3.Error as exc:
         conn.rollback()
         raise DatabaseError(f"SQLite operation failed: {exc}") from exc
@@ -83,226 +245,304 @@ def get_connection(db_path: str = DEFAULT_DB_PATH) -> Iterator[sqlite3.Connectio
         conn.close()
 
 
-def init_db(db_path: str = DEFAULT_DB_PATH, seed_sample: bool = True) -> None:
-    """Create tables if missing and seed sample data on first initialization."""
-    with get_connection(db_path) as conn:
+def _migrate_legacy_sqlite_schema(conn: sqlite3.Connection) -> None:
+    """Drop legacy v1 single-user demo tables if they lack user_id isolation."""
+    tx_table = conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='transactions';"
+    ).fetchone()
+    if tx_table is not None:
+        cols = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(transactions);").fetchall()
+        }
+        if "user_id" not in cols:
+            conn.execute("DROP TABLE IF EXISTS transactions;")
+            conn.execute("DROP TABLE IF EXISTS budgets;")
+            conn.execute("DROP TABLE IF EXISTS settings;")
+
+
+def init_db(db_path: str = DEFAULT_DB_PATH) -> None:
+    """Create multi-user schema if missing. Never seeds sample or demo records."""
+    with get_connection(db_path) as (conn, is_pg):
+        if not is_pg:
+            _migrate_legacy_sqlite_schema(conn)
+
+        pk_def = "SERIAL PRIMARY KEY" if is_pg else "INTEGER PRIMARY KEY AUTOINCREMENT"
+        amt_def = "DOUBLE PRECISION" if is_pg else "REAL"
+        ts_def = "TIMESTAMP" if is_pg else "TEXT"
+
+        conn.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS users (
+                id {pk_def},
+                name TEXT NOT NULL,
+                email TEXT NOT NULL UNIQUE,
+                password_hash TEXT NOT NULL,
+                created_at {ts_def} NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at {ts_def} NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                last_login_at {ts_def}
+            );
+            """
+        )
         conn.execute(
             """
+            CREATE INDEX IF NOT EXISTS idx_users_email
+            ON users (email);
+            """
+        )
+
+        conn.execute(
+            f"""
             CREATE TABLE IF NOT EXISTS transactions (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id {pk_def},
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
                 date TEXT NOT NULL,
                 description TEXT NOT NULL,
-                amount REAL NOT NULL CHECK (amount > 0),
+                amount {amt_def} NOT NULL CHECK (amount > 0),
                 type TEXT NOT NULL CHECK (type IN ('Income', 'Expense')),
                 category TEXT NOT NULL,
                 payment_method TEXT NOT NULL,
                 notes TEXT NOT NULL DEFAULT '',
-                created_at TEXT NOT NULL DEFAULT (datetime('now')),
-                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+                created_at {ts_def} NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at {ts_def} NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
             """
         )
         conn.execute(
             """
-            CREATE INDEX IF NOT EXISTS idx_transactions_date
-            ON transactions (date DESC);
+            CREATE INDEX IF NOT EXISTS idx_transactions_user_date
+            ON transactions (user_id, date DESC);
             """
         )
         conn.execute(
             """
-            CREATE INDEX IF NOT EXISTS idx_transactions_type_category
-            ON transactions (type, category);
+            CREATE INDEX IF NOT EXISTS idx_transactions_user_type_cat
+            ON transactions (user_id, type, category);
             """
         )
+
         conn.execute(
-            """
+            f"""
             CREATE TABLE IF NOT EXISTS budgets (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                category TEXT NOT NULL UNIQUE,
-                monthly_limit REAL NOT NULL CHECK (monthly_limit > 0),
-                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-            );
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS settings (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL,
-                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+                id {pk_def},
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                category TEXT NOT NULL,
+                monthly_limit {amt_def} NOT NULL CHECK (monthly_limit > 0),
+                updated_at {ts_def} NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE (user_id, category)
             );
             """
         )
 
-        for key, value in DEFAULT_SETTINGS.items():
-            conn.execute(
+        conn.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS user_settings (
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                key TEXT NOT NULL,
+                value TEXT NOT NULL,
+                updated_at {ts_def} NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (user_id, key)
+            );
+            """
+        )
+
+
+# ---------------------------------------------------------------------------
+# USER AUTHENTICATION & PROFILE OPERATIONS
+# ---------------------------------------------------------------------------
+
+
+def register_user(
+    name: str,
+    email: str,
+    password: str,
+    currency: str = "USD",
+    db_path: str = DEFAULT_DB_PATH,
+) -> dict[str, Any]:
+    """Create a new user account with salted scrypt password hash and empty ledger."""
+    clean_name = validate_name(name)
+    clean_email = validate_email(email)
+    validate_password_strength(password)
+    pw_hash = hash_password(password)
+    clean_currency = (currency or "USD").strip().upper()[:5] or "USD"
+
+    with get_connection(db_path) as (conn, is_pg):
+        existing = _query_one(
+            conn,
+            is_pg,
+            "SELECT id FROM users WHERE email = ?;",
+            (clean_email,),
+        )
+        if existing is not None:
+            raise ValueError("An account with this email already exists.")
+
+        user_id = _insert_returning_id(
+            conn,
+            is_pg,
+            """
+            INSERT INTO users (name, email, password_hash)
+            VALUES (?, ?, ?);
+            """,
+            (clean_name, clean_email, pw_hash),
+        )
+
+        defaults = dict(DEFAULT_SETTINGS)
+        defaults["currency"] = clean_currency
+        for key, value in defaults.items():
+            _execute(
+                conn,
+                is_pg,
                 """
-                INSERT OR IGNORE INTO settings (key, value)
-                VALUES (?, ?);
+                INSERT INTO user_settings (user_id, key, value)
+                VALUES (?, ?, ?)
+                ON CONFLICT (user_id, key) DO NOTHING;
                 """,
-                (key, value),
+                (user_id, key, value),
             )
 
-        if seed_sample:
-            seeded_row = conn.execute(
-                "SELECT value FROM settings WHERE key = 'sample_seeded';"
-            ).fetchone()
-            tx_count_row = conn.execute(
-                "SELECT COUNT(*) AS cnt FROM transactions;"
-            ).fetchone()
-
-            if seeded_row is None and tx_count_row["cnt"] == 0:
-                _seed_initial_data(conn)
-                conn.execute(
-                    """
-                    INSERT OR REPLACE INTO settings (key, value, updated_at)
-                    VALUES ('sample_seeded', '1', datetime('now'));
-                    """
-                )
+        user_row = _query_one(
+            conn,
+            is_pg,
+            "SELECT id, name, email, created_at FROM users WHERE id = ?;",
+            (user_id,),
+        )
+        return {
+            "id": int(user_row["id"]),
+            "name": str(user_row["name"]),
+            "email": str(user_row["email"]),
+            "created_at": str(user_row["created_at"]),
+        }
 
 
-def _shift_month(anchor: date, months_back: int, day: int) -> str:
-    """Return an ISO date string shifted backward by `months_back` months."""
-    year = anchor.year
-    month = anchor.month - months_back
-    while month <= 0:
-        month += 12
-        year -= 1
-    # Clamp day to valid calendar day for target month
-    if month == 12:
-        next_month_first = date(year + 1, 1, 1)
-    else:
-        next_month_first = date(year, month + 1, 1)
-    last_day = (next_month_first - timedelta(days=1)).day
-    safe_day = min(max(day, 1), last_day)
-    target = date(year, month, safe_day)
-    if target > anchor:
-        target = anchor
-    return target.isoformat()
+def authenticate_user(
+    email: str,
+    password: str,
+    db_path: str = DEFAULT_DB_PATH,
+) -> dict[str, Any] | None:
+    """Authenticate a user by email and password. Returns sanitized user dict or None."""
+    try:
+        clean_email = validate_email(email)
+    except ValueError:
+        return None
+    if not password:
+        return None
+
+    with get_connection(db_path) as (conn, is_pg):
+        row = _query_one(
+            conn,
+            is_pg,
+            """
+            SELECT id, name, email, password_hash, created_at
+            FROM users
+            WHERE email = ?;
+            """,
+            (clean_email,),
+        )
+        if row is None or not verify_password(password, str(row["password_hash"])):
+            return None
+
+        _execute(
+            conn,
+            is_pg,
+            "UPDATE users SET last_login_at = CURRENT_TIMESTAMP WHERE id = ?;",
+            (int(row["id"]),),
+        )
+
+        return {
+            "id": int(row["id"]),
+            "name": str(row["name"]),
+            "email": str(row["email"]),
+            "created_at": str(row["created_at"]),
+        }
 
 
-def _seed_initial_data(conn: sqlite3.Connection) -> None:
-    """Insert 6 months of realistic multi-category transactions and budgets."""
-    today = date.today()
+def get_user_by_id(
+    user_id: int, db_path: str = DEFAULT_DB_PATH
+) -> dict[str, Any] | None:
+    """Fetch public profile attributes for an authenticated user."""
+    uid = _require_user_id(user_id)
+    with get_connection(db_path) as (conn, is_pg):
+        row = _query_one(
+            conn,
+            is_pg,
+            """
+            SELECT id, name, email, created_at, updated_at, last_login_at
+            FROM users
+            WHERE id = ?;
+            """,
+            (uid,),
+        )
+        if row is None:
+            return None
+        return {
+            "id": int(row["id"]),
+            "name": str(row["name"]),
+            "email": str(row["email"]),
+            "created_at": str(row["created_at"]),
+            "updated_at": str(row["updated_at"]),
+            "last_login_at": str(row["last_login_at"]) if row.get("last_login_at") else None,
+        }
 
-    # Monthly recurring and variable templates across 6 months (5 months ago -> current month)
-    sample_records: list[tuple[str, str, float, str, str, str, str]] = []
 
-    monthly_templates = [
-        # (months_back, day, description, amount, type, category, payment_method, notes)
-        # --- 5 months ago ---
-        (5, 1, "TechCorp Monthly Payroll", 5800.00, "Income", "Salary", "Bank Transfer", "Primary salary deposit"),
-        (5, 12, "Dividend Payout - Index ETF", 185.00, "Income", "Investments & Dividends", "Bank Transfer", "Quarterly distribution"),
-        (5, 2, "Skyline Apartments Rent", 1650.00, "Expense", "Housing & Rent", "Bank Transfer", "Monthly lease"),
-        (5, 4, "Whole Foods Market", 245.50, "Expense", "Groceries", "Credit Card", "Weekly essentials"),
-        (5, 8, "Fiber Internet & Electric", 162.40, "Expense", "Utilities & Internet", "Debit Card", "Auto-pay utilities"),
-        (5, 11, "Metro Transit Pass", 95.00, "Expense", "Transportation", "Digital Wallet", "Monthly commuter pass"),
-        (5, 15, "Trader Joe's Grocery Run", 198.20, "Expense", "Groceries", "Debit Card", "Pantry restock"),
-        (5, 18, "Cloud & Streaming Bundle", 64.99, "Expense", "Software & Subscriptions", "Credit Card", "Productivity & media"),
-        (5, 21, "Blue Bottle & Bistro", 112.80, "Expense", "Dining & Coffee", "Credit Card", "Client coffee & dinner"),
-        (5, 25, "Pharmacy & Wellness", 78.00, "Expense", "Healthcare", "Debit Card", "Prescriptions"),
-        (5, 27, "Cinema & Live Music", 86.00, "Expense", "Entertainment", "Digital Wallet", "Weekend outing"),
+def update_user_profile(
+    user_id: int, name: str, db_path: str = DEFAULT_DB_PATH
+) -> bool:
+    """Update the authenticated user's display name."""
+    uid = _require_user_id(user_id)
+    clean_name = validate_name(name)
+    with get_connection(db_path) as (conn, is_pg):
+        updated = _execute(
+            conn,
+            is_pg,
+            """
+            UPDATE users
+            SET name = ?, updated_at = CURRENT_TIMESTAMP
+            WHERE id = ?;
+            """,
+            (clean_name, uid),
+        )
+        return updated > 0
 
-        # --- 4 months ago ---
-        (4, 1, "TechCorp Monthly Payroll", 5800.00, "Income", "Salary", "Bank Transfer", "Primary salary deposit"),
-        (4, 16, "UX Advisory Retainer", 650.00, "Income", "Freelance & Consulting", "Bank Transfer", "Product audit engagement"),
-        (4, 2, "Skyline Apartments Rent", 1650.00, "Expense", "Housing & Rent", "Bank Transfer", "Monthly lease"),
-        (4, 5, "Fresh Market Groceries", 262.10, "Expense", "Groceries", "Credit Card", "Fresh produce & staples"),
-        (4, 7, "City Power & Fiber", 158.90, "Expense", "Utilities & Internet", "Debit Card", "Monthly utility bill"),
-        (4, 10, "Rideshare & Fuel", 128.40, "Expense", "Transportation", "Credit Card", "Airport & city trips"),
-        (4, 14, "Artisan Cafe & Sushi", 148.60, "Expense", "Dining & Coffee", "Credit Card", "Team lunch & dinner"),
-        (4, 19, "Whole Foods Market", 214.30, "Expense", "Groceries", "Debit Card", "Household groceries"),
-        (4, 20, "Cloud & AI Tools", 79.00, "Expense", "Software & Subscriptions", "Credit Card", "Developer subscriptions"),
-        (4, 24, "Running Shoes & Apparel", 174.50, "Expense", "Shopping & Lifestyle", "Credit Card", "Seasonal gear"),
-        (4, 28, "Online Course Renewal", 49.00, "Expense", "Education", "Debit Card", "Data engineering track"),
 
-        # --- 3 months ago ---
-        (3, 1, "TechCorp Monthly Payroll", 5800.00, "Income", "Salary", "Bank Transfer", "Primary salary deposit"),
-        (3, 14, "Performance Spot Bonus", 450.00, "Income", "Bonus & Rewards", "Bank Transfer", "Q3 delivery bonus"),
-        (3, 2, "Skyline Apartments Rent", 1650.00, "Expense", "Housing & Rent", "Bank Transfer", "Monthly lease"),
-        (3, 5, "Whole Foods Market", 254.00, "Expense", "Groceries", "Credit Card", "Weekly groceries"),
-        (3, 8, "Utilities & Mobile Plan", 171.25, "Expense", "Utilities & Internet", "Debit Card", "Electric, fiber, mobile"),
-        (3, 12, "Dental Checkup", 145.00, "Expense", "Healthcare", "Credit Card", "Routine cleaning"),
-        (3, 15, "Boutique Hotel Weekend", 385.00, "Expense", "Travel & Leisure", "Credit Card", "Regional getaway"),
-        (3, 18, "Neighborhood Market", 210.45, "Expense", "Groceries", "Debit Card", "Meal prep"),
-        (3, 21, "Cloud & Streaming Bundle", 68.99, "Expense", "Software & Subscriptions", "Credit Card", "SaaS renewals"),
-        (3, 23, "Steakhouse & Espresso Bar", 164.20, "Expense", "Dining & Coffee", "Credit Card", "Anniversary dinner"),
-        (3, 26, "Metro & Rideshare", 114.00, "Expense", "Transportation", "Instant Pay", "Commute & rides"),
+def change_user_password(
+    user_id: int,
+    current_password: str,
+    new_password: str,
+    confirm_password: str,
+    db_path: str = DEFAULT_DB_PATH,
+) -> None:
+    """Verify current password and update to a new salted scrypt hash."""
+    uid = _require_user_id(user_id)
+    validate_password_strength(new_password)
+    if new_password != confirm_password:
+        raise ValueError("New passwords do not match.")
 
-        # --- 2 months ago ---
-        (2, 1, "TechCorp Monthly Payroll", 6000.00, "Income", "Salary", "Bank Transfer", "Annual merit adjustment"),
-        (2, 11, "Dividend Payout - Index ETF", 192.50, "Income", "Investments & Dividends", "Bank Transfer", "Quarterly distribution"),
-        (2, 19, "Analytics Workshop", 520.00, "Income", "Freelance & Consulting", "Bank Transfer", "Guest workshop fee"),
-        (2, 2, "Skyline Apartments Rent", 1650.00, "Expense", "Housing & Rent", "Bank Transfer", "Monthly lease"),
-        (2, 4, "Organic Grocer", 272.80, "Expense", "Groceries", "Credit Card", "Groceries & supplies"),
-        (2, 7, "Fiber & Energy Utility", 166.00, "Expense", "Utilities & Internet", "Debit Card", "Monthly utilities"),
-        (2, 10, "Commuter Rail & Fuel", 132.50, "Expense", "Transportation", "Digital Wallet", "Transport"),
-        (2, 14, "Bistro & Coffee Roasters", 156.90, "Expense", "Dining & Coffee", "Credit Card", "Weekend dining"),
-        (2, 17, "Software & Cloud Suite", 84.00, "Expense", "Software & Subscriptions", "Credit Card", "Dev & storage tools"),
-        (2, 20, "Fresh Harvest Market", 229.60, "Expense", "Groceries", "Debit Card", "Weekly groceries"),
-        (2, 23, "Home Office Desk Lamp", 139.00, "Expense", "Shopping & Lifestyle", "Credit Card", "Workspace upgrade"),
-        (2, 27, "Concert Tickets", 142.00, "Expense", "Entertainment", "Credit Card", "Live show"),
+    with get_connection(db_path) as (conn, is_pg):
+        row = _query_one(
+            conn,
+            is_pg,
+            "SELECT password_hash FROM users WHERE id = ?;",
+            (uid,),
+        )
+        if row is None or not verify_password(current_password, str(row["password_hash"])):
+            raise ValueError("Current password is incorrect.")
 
-        # --- 1 month ago ---
-        (1, 1, "TechCorp Monthly Payroll", 6000.00, "Income", "Salary", "Bank Transfer", "Primary salary deposit"),
-        (1, 18, "FinTech Architecture Review", 780.00, "Income", "Freelance & Consulting", "Bank Transfer", "Advisory sprint"),
-        (1, 2, "Skyline Apartments Rent", 1650.00, "Expense", "Housing & Rent", "Bank Transfer", "Monthly lease"),
-        (1, 5, "Whole Foods Market", 268.40, "Expense", "Groceries", "Credit Card", "Weekly groceries"),
-        (1, 8, "Electric, Gas & Fiber", 184.30, "Expense", "Utilities & Internet", "Debit Card", "Autumn heating + fiber"),
-        (1, 11, "Transit & Rideshare", 122.00, "Expense", "Transportation", "Instant Pay", "Monthly commute"),
-        (1, 14, "Omakase & Specialty Coffee", 215.75, "Expense", "Dining & Coffee", "Credit Card", "Client dinner & cafes"),
-        (1, 17, "Trader Joe's Market", 236.10, "Expense", "Groceries", "Debit Card", "Pantry & produce"),
-        (1, 20, "SaaS & AI Subscriptions", 89.00, "Expense", "Software & Subscriptions", "Credit Card", "Monthly tools"),
-        (1, 22, "Ergonomic Chair Upgrade", 295.00, "Expense", "Shopping & Lifestyle", "Credit Card", "Home office chair"),
-        (1, 25, "Vision & Optical Care", 160.00, "Expense", "Healthcare", "Debit Card", "Annual eye exam"),
-        (1, 28, "Streaming & Museum Pass", 94.00, "Expense", "Entertainment", "Digital Wallet", "Cultural pass"),
+        new_hash = hash_password(new_password)
+        _execute(
+            conn,
+            is_pg,
+            """
+            UPDATE users
+            SET password_hash = ?, updated_at = CURRENT_TIMESTAMP
+            WHERE id = ?;
+            """,
+            (new_hash, uid),
+        )
 
-        # --- Current month (anchored <= today) ---
-        (0, 1, "TechCorp Monthly Payroll", 6000.00, "Income", "Salary", "Bank Transfer", "Primary salary deposit"),
-        (0, 2, "Skyline Apartments Rent", 1650.00, "Expense", "Housing & Rent", "Bank Transfer", "Monthly lease"),
-        (0, 3, "Whole Foods Market", 284.60, "Expense", "Groceries", "Credit Card", "Weekly groceries"),
-        (0, 5, "Electric & Fiber Internet", 176.50, "Expense", "Utilities & Internet", "Debit Card", "Monthly utilities"),
-        (0, 6, "Metro Pass & Rideshare", 138.00, "Expense", "Transportation", "Digital Wallet", "Transit + airport ride"),
-        (0, 8, "Artisan Dining & Coffee", 342.40, "Expense", "Dining & Coffee", "Credit Card", "Hosting & cafe visits"),
-        (0, 10, "SaaS & Cloud Subscriptions", 94.00, "Expense", "Software & Subscriptions", "Credit Card", "Productivity suite"),
-        (0, 12, "Freelance Dashboard Audit", 550.00, "Income", "Freelance & Consulting", "Bank Transfer", "Design consultation"),
-        (0, 14, "Fresh Market Groceries", 248.90, "Expense", "Groceries", "Debit Card", "Household food"),
-        (0, 16, "Winter Jacket & Electronics", 418.00, "Expense", "Shopping & Lifestyle", "Credit Card", "Seasonal wardrobe & hub"),
-        (0, 18, "Flight & Hotel Deposit", 510.00, "Expense", "Travel & Leisure", "Credit Card", "Upcoming holiday trip"),
-        (0, 20, "Pharmacy & Fitness", 112.00, "Expense", "Healthcare", "Debit Card", "Supplements & gym"),
-    ]
 
-    for months_back, day, desc, amount, tx_type, category, method, notes in monthly_templates:
-        tx_date = _shift_month(today, months_back, day)
-        sample_records.append((tx_date, desc, amount, tx_type, category, method, notes))
-
-    conn.executemany(
-        """
-        INSERT INTO transactions (date, description, amount, type, category, payment_method, notes)
-        VALUES (?, ?, ?, ?, ?, ?, ?);
-        """,
-        sample_records,
-    )
-
-    sample_budgets = [
-        ("Housing & Rent", 1700.00),
-        ("Groceries", 550.00),
-        ("Dining & Coffee", 260.00),
-        ("Transportation", 180.00),
-        ("Utilities & Internet", 200.00),
-        ("Software & Subscriptions", 100.00),
-        ("Healthcare", 150.00),
-        ("Shopping & Lifestyle", 300.00),
-        ("Travel & Leisure", 400.00),
-        ("Entertainment", 150.00),
-    ]
-    conn.executemany(
-        """
-        INSERT OR IGNORE INTO budgets (category, monthly_limit)
-        VALUES (?, ?);
-        """,
-        sample_budgets,
-    )
+# ---------------------------------------------------------------------------
+# USER-SCOPED TRANSACTION CRUD
+# ---------------------------------------------------------------------------
 
 
 def validate_transaction_payload(
@@ -367,26 +607,31 @@ def validate_transaction_payload(
 
 
 def add_transaction(
+    user_id: int,
     tx_date: str | date,
     description: str,
     amount: float,
     tx_type: str,
     category: str,
-    payment_method: str,
+    payment_method: str = "Bank Transfer",
     notes: str = "",
     db_path: str = DEFAULT_DB_PATH,
 ) -> int:
-    """Validate and insert a new transaction, returning its database ID."""
+    """Validate and insert a transaction owned by `user_id`."""
+    uid = _require_user_id(user_id)
     payload = validate_transaction_payload(
         tx_date, description, amount, tx_type, category, payment_method, notes
     )
-    with get_connection(db_path) as conn:
-        cursor = conn.execute(
+    with get_connection(db_path) as (conn, is_pg):
+        return _insert_returning_id(
+            conn,
+            is_pg,
             """
-            INSERT INTO transactions (date, description, amount, type, category, payment_method, notes)
-            VALUES (?, ?, ?, ?, ?, ?, ?);
+            INSERT INTO transactions (user_id, date, description, amount, type, category, payment_method, notes)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?);
             """,
             (
+                uid,
                 payload["date"],
                 payload["description"],
                 payload["amount"],
@@ -396,10 +641,10 @@ def add_transaction(
                 payload["notes"],
             ),
         )
-        return int(cursor.lastrowid)
 
 
 def update_transaction(
+    user_id: int,
     transaction_id: int,
     tx_date: str | date,
     description: str,
@@ -410,12 +655,15 @@ def update_transaction(
     notes: str = "",
     db_path: str = DEFAULT_DB_PATH,
 ) -> bool:
-    """Update an existing transaction by ID. Returns True if a row was updated."""
+    """Update a transaction only if it belongs to `user_id`."""
+    uid = _require_user_id(user_id)
     payload = validate_transaction_payload(
         tx_date, description, amount, tx_type, category, payment_method, notes
     )
-    with get_connection(db_path) as conn:
-        cursor = conn.execute(
+    with get_connection(db_path) as (conn, is_pg):
+        updated = _execute(
+            conn,
+            is_pg,
             """
             UPDATE transactions
             SET date = ?,
@@ -425,8 +673,8 @@ def update_transaction(
                 category = ?,
                 payment_method = ?,
                 notes = ?,
-                updated_at = datetime('now')
-            WHERE id = ?;
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = ? AND user_id = ?;
             """,
             (
                 payload["date"],
@@ -437,39 +685,49 @@ def update_transaction(
                 payload["payment_method"],
                 payload["notes"],
                 int(transaction_id),
+                uid,
             ),
         )
-        return cursor.rowcount > 0
+        return updated > 0
 
 
-def delete_transaction(transaction_id: int, db_path: str = DEFAULT_DB_PATH) -> bool:
-    """Delete a transaction by ID. Returns True if a row was deleted."""
-    with get_connection(db_path) as conn:
-        cursor = conn.execute(
-            "DELETE FROM transactions WHERE id = ?;",
-            (int(transaction_id),),
+def delete_transaction(
+    user_id: int, transaction_id: int, db_path: str = DEFAULT_DB_PATH
+) -> bool:
+    """Delete a transaction only if it belongs to `user_id`."""
+    uid = _require_user_id(user_id)
+    with get_connection(db_path) as (conn, is_pg):
+        deleted = _execute(
+            conn,
+            is_pg,
+            "DELETE FROM transactions WHERE id = ? AND user_id = ?;",
+            (int(transaction_id), uid),
         )
-        return cursor.rowcount > 0
+        return deleted > 0
 
 
 def get_transaction_by_id(
-    transaction_id: int, db_path: str = DEFAULT_DB_PATH
+    user_id: int, transaction_id: int, db_path: str = DEFAULT_DB_PATH
 ) -> dict[str, Any] | None:
-    """Fetch a single transaction as a dict, or None if not found."""
-    with get_connection(db_path) as conn:
-        row = conn.execute(
+    """Fetch a single transaction owned by `user_id`, or None if inaccessible."""
+    uid = _require_user_id(user_id)
+    with get_connection(db_path) as (conn, is_pg):
+        row = _query_one(
+            conn,
+            is_pg,
             """
-            SELECT id, date, description, amount, type, category, payment_method, notes,
-                   created_at, updated_at
+            SELECT id, user_id, date, description, amount, type, category,
+                   payment_method, notes, created_at, updated_at
             FROM transactions
-            WHERE id = ?;
+            WHERE id = ? AND user_id = ?;
             """,
-            (int(transaction_id),),
-        ).fetchone()
-        return dict(row) if row else None
+            (int(transaction_id), uid),
+        )
+        return row
 
 
 def fetch_transactions_df(
+    user_id: int,
     start_date: str | date | None = None,
     end_date: str | date | None = None,
     tx_type: str | None = None,
@@ -477,9 +735,10 @@ def fetch_transactions_df(
     search_query: str | None = None,
     db_path: str = DEFAULT_DB_PATH,
 ) -> pd.DataFrame:
-    """Query transactions with optional filters and return a typed DataFrame."""
-    clauses: list[str] = []
-    params: list[Any] = []
+    """Query transactions strictly scoped to `user_id` with optional filters."""
+    uid = _require_user_id(user_id)
+    clauses: list[str] = ["user_id = ?"]
+    params: list[Any] = [uid]
 
     if start_date is not None:
         start_str = start_date.isoformat() if isinstance(start_date, date) else str(start_date)
@@ -501,10 +760,13 @@ def fetch_transactions_df(
 
     if search_query and search_query.strip():
         like = f"%{search_query.strip()}%"
-        clauses.append("(description LIKE ? OR category LIKE ? OR payment_method LIKE ? OR notes LIKE ?)")
+        clauses.append(
+            "(LOWER(description) LIKE LOWER(?) OR LOWER(category) LIKE LOWER(?) "
+            "OR LOWER(payment_method) LIKE LOWER(?) OR LOWER(notes) LIKE LOWER(?))"
+        )
         params.extend([like, like, like, like])
 
-    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    where_sql = f"WHERE {' AND '.join(clauses)}"
     query = f"""
         SELECT id, date, description, amount, type, category, payment_method, notes
         FROM transactions
@@ -512,30 +774,51 @@ def fetch_transactions_df(
         ORDER BY date DESC, id DESC;
     """
 
-    with get_connection(db_path) as conn:
-        rows = conn.execute(query, params).fetchall()
+    with get_connection(db_path) as (conn, is_pg):
+        rows = _query_all(conn, is_pg, query, params)
 
-    columns = ["id", "date", "description", "amount", "type", "category", "payment_method", "notes"]
+    columns = [
+        "id",
+        "date",
+        "description",
+        "amount",
+        "type",
+        "category",
+        "payment_method",
+        "notes",
+    ]
     if not rows:
         df = pd.DataFrame(columns=columns)
         df["amount"] = df["amount"].astype(float)
         return df
 
-    df = pd.DataFrame([dict(r) for r in rows], columns=columns)
+    df = pd.DataFrame(rows, columns=columns)
     df["amount"] = pd.to_numeric(df["amount"], errors="coerce").fillna(0.0)
     return df
 
 
-def fetch_budgets_df(db_path: str = DEFAULT_DB_PATH) -> pd.DataFrame:
-    """Return all category budgets sorted alphabetically by category."""
-    with get_connection(db_path) as conn:
-        rows = conn.execute(
+# ---------------------------------------------------------------------------
+# USER-SCOPED BUDGET CRUD
+# ---------------------------------------------------------------------------
+
+
+def fetch_budgets_df(
+    user_id: int, db_path: str = DEFAULT_DB_PATH
+) -> pd.DataFrame:
+    """Return all category budgets owned by `user_id`."""
+    uid = _require_user_id(user_id)
+    with get_connection(db_path) as (conn, is_pg):
+        rows = _query_all(
+            conn,
+            is_pg,
             """
             SELECT id, category, monthly_limit, updated_at
             FROM budgets
+            WHERE user_id = ?
             ORDER BY category ASC;
-            """
-        ).fetchall()
+            """,
+            (uid,),
+        )
 
     columns = ["id", "category", "monthly_limit", "updated_at"]
     if not rows:
@@ -543,15 +826,19 @@ def fetch_budgets_df(db_path: str = DEFAULT_DB_PATH) -> pd.DataFrame:
         df["monthly_limit"] = df["monthly_limit"].astype(float)
         return df
 
-    df = pd.DataFrame([dict(r) for r in rows], columns=columns)
+    df = pd.DataFrame(rows, columns=columns)
     df["monthly_limit"] = pd.to_numeric(df["monthly_limit"], errors="coerce").fillna(0.0)
     return df
 
 
 def upsert_budget(
-    category: str, monthly_limit: float, db_path: str = DEFAULT_DB_PATH
+    user_id: int,
+    category: str,
+    monthly_limit: float,
+    db_path: str = DEFAULT_DB_PATH,
 ) -> int:
-    """Create or update a monthly budget limit for an expense category."""
+    """Create or update a category monthly budget strictly for `user_id`."""
+    uid = _require_user_id(user_id)
     clean_category = (category or "").strip()
     if not clean_category:
         raise ValueError("Budget category is required.")
@@ -563,31 +850,37 @@ def upsert_budget(
     if limit_val <= 0:
         raise ValueError("Budget limit must be greater than zero.")
 
-    with get_connection(db_path) as conn:
-        conn.execute(
+    with get_connection(db_path) as (conn, is_pg):
+        _execute(
+            conn,
+            is_pg,
             """
-            INSERT INTO budgets (category, monthly_limit, updated_at)
-            VALUES (?, ?, datetime('now'))
-            ON CONFLICT(category) DO UPDATE SET
+            INSERT INTO budgets (user_id, category, monthly_limit, updated_at)
+            VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT (user_id, category) DO UPDATE SET
                 monthly_limit = excluded.monthly_limit,
-                updated_at = datetime('now');
+                updated_at = CURRENT_TIMESTAMP;
             """,
-            (clean_category, limit_val),
+            (uid, clean_category, limit_val),
         )
-        row = conn.execute(
-            "SELECT id FROM budgets WHERE category = ?;",
-            (clean_category,),
-        ).fetchone()
+        row = _query_one(
+            conn,
+            is_pg,
+            "SELECT id FROM budgets WHERE user_id = ? AND category = ?;",
+            (uid, clean_category),
+        )
         return int(row["id"])
 
 
 def update_budget_by_id(
+    user_id: int,
     budget_id: int,
     category: str,
     monthly_limit: float,
     db_path: str = DEFAULT_DB_PATH,
 ) -> bool:
-    """Update an existing budget row by its ID."""
+    """Update a budget row only if it belongs to `user_id`."""
+    uid = _require_user_id(user_id)
     clean_category = (category or "").strip()
     if not clean_category:
         raise ValueError("Budget category is required.")
@@ -598,101 +891,155 @@ def update_budget_by_id(
     if limit_val <= 0:
         raise ValueError("Budget limit must be greater than zero.")
 
-    with get_connection(db_path) as conn:
-        cursor = conn.execute(
+    with get_connection(db_path) as (conn, is_pg):
+        updated = _execute(
+            conn,
+            is_pg,
             """
             UPDATE budgets
-            SET category = ?, monthly_limit = ?, updated_at = datetime('now')
-            WHERE id = ?;
+            SET category = ?, monthly_limit = ?, updated_at = CURRENT_TIMESTAMP
+            WHERE id = ? AND user_id = ?;
             """,
-            (clean_category, limit_val, int(budget_id)),
+            (clean_category, limit_val, int(budget_id), uid),
         )
-        return cursor.rowcount > 0
+        return updated > 0
 
 
-def delete_budget(budget_id: int, db_path: str = DEFAULT_DB_PATH) -> bool:
-    """Delete a category budget by ID."""
-    with get_connection(db_path) as conn:
-        cursor = conn.execute(
-            "DELETE FROM budgets WHERE id = ?;",
-            (int(budget_id),),
+def delete_budget(
+    user_id: int, budget_id: int, db_path: str = DEFAULT_DB_PATH
+) -> bool:
+    """Delete a category budget only if it belongs to `user_id`."""
+    uid = _require_user_id(user_id)
+    with get_connection(db_path) as (conn, is_pg):
+        deleted = _execute(
+            conn,
+            is_pg,
+            "DELETE FROM budgets WHERE id = ? AND user_id = ?;",
+            (int(budget_id), uid),
         )
-        return cursor.rowcount > 0
+        return deleted > 0
 
 
-def get_all_settings(db_path: str = DEFAULT_DB_PATH) -> dict[str, str]:
-    """Retrieve all settings merged with defaults."""
+# ---------------------------------------------------------------------------
+# USER-SCOPED SETTINGS & DIAGNOSTICS
+# ---------------------------------------------------------------------------
+
+
+def get_all_settings(
+    user_id: int, db_path: str = DEFAULT_DB_PATH
+) -> dict[str, str]:
+    """Retrieve all preference settings for `user_id` merged with defaults."""
+    uid = _require_user_id(user_id)
     settings = dict(DEFAULT_SETTINGS)
-    with get_connection(db_path) as conn:
-        rows = conn.execute("SELECT key, value FROM settings;").fetchall()
+    with get_connection(db_path) as (conn, is_pg):
+        rows = _query_all(
+            conn,
+            is_pg,
+            "SELECT key, value FROM user_settings WHERE user_id = ?;",
+            (uid,),
+        )
     for row in rows:
-        settings[row["key"]] = row["value"]
+        settings[str(row["key"])] = str(row["value"])
     return settings
 
 
-def get_setting(key: str, default: str = "", db_path: str = DEFAULT_DB_PATH) -> str:
-    """Retrieve a single setting value."""
-    with get_connection(db_path) as conn:
-        row = conn.execute(
-            "SELECT value FROM settings WHERE key = ?;",
-            (key,),
-        ).fetchone()
+def get_setting(
+    user_id: int,
+    key: str,
+    default: str = "",
+    db_path: str = DEFAULT_DB_PATH,
+) -> str:
+    """Retrieve a single preference setting for `user_id`."""
+    uid = _require_user_id(user_id)
+    with get_connection(db_path) as (conn, is_pg):
+        row = _query_one(
+            conn,
+            is_pg,
+            "SELECT value FROM user_settings WHERE user_id = ? AND key = ?;",
+            (uid, key),
+        )
     if row is not None:
         return str(row["value"])
     return DEFAULT_SETTINGS.get(key, default)
 
 
-def set_setting(key: str, value: str, db_path: str = DEFAULT_DB_PATH) -> None:
-    """Persist a setting key-value pair."""
+def set_setting(
+    user_id: int,
+    key: str,
+    value: str,
+    db_path: str = DEFAULT_DB_PATH,
+) -> None:
+    """Persist a user preference key-value pair."""
+    uid = _require_user_id(user_id)
     clean_key = (key or "").strip()
     if not clean_key:
         raise ValueError("Setting key cannot be empty.")
-    with get_connection(db_path) as conn:
-        conn.execute(
+    with get_connection(db_path) as (conn, is_pg):
+        _execute(
+            conn,
+            is_pg,
             """
-            INSERT INTO settings (key, value, updated_at)
-            VALUES (?, ?, datetime('now'))
-            ON CONFLICT(key) DO UPDATE SET
+            INSERT INTO user_settings (user_id, key, value, updated_at)
+            VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT (user_id, key) DO UPDATE SET
                 value = excluded.value,
-                updated_at = datetime('now');
+                updated_at = CURRENT_TIMESTAMP;
             """,
-            (clean_key, str(value)),
+            (uid, clean_key, str(value)),
         )
 
 
-def reset_to_sample_data(db_path: str = DEFAULT_DB_PATH) -> None:
-    """Clear existing transactions and budgets and re-seed demonstration records."""
-    with get_connection(db_path) as conn:
-        conn.execute("DELETE FROM transactions;")
-        conn.execute("DELETE FROM budgets;")
-        _seed_initial_data(conn)
-        conn.execute(
-            """
-            INSERT OR REPLACE INTO settings (key, value, updated_at)
-            VALUES ('sample_seeded', '1', datetime('now'));
-            """
+def get_database_info(
+    user_id: int, db_path: str = DEFAULT_DB_PATH
+) -> dict[str, Any]:
+    """Return user-scoped storage diagnostics and backend mode metadata."""
+    uid = _require_user_id(user_id)
+    backend_info = get_backend_status(db_path)
+    is_pg_mode = backend_info["backend"] == "postgresql"
+
+    size_kb = 0.0
+    location_label = "External Supabase PostgreSQL"
+    if not is_pg_mode:
+        abs_path = os.path.abspath(db_path)
+        size_bytes = os.path.getsize(abs_path) if os.path.exists(abs_path) else 0
+        size_kb = round(size_bytes / 1024, 2)
+        location_label = abs_path
+
+    with get_connection(db_path) as (conn, is_pg):
+        tx_row = _query_one(
+            conn,
+            is_pg,
+            "SELECT COUNT(*) AS cnt FROM transactions WHERE user_id = ?;",
+            (uid,),
         )
-
-
-def get_database_info(db_path: str = DEFAULT_DB_PATH) -> dict[str, Any]:
-    """Return metadata about the SQLite database file and row counts."""
-    abs_path = os.path.abspath(db_path)
-    size_bytes = os.path.getsize(abs_path) if os.path.exists(abs_path) else 0
-
-    with get_connection(db_path) as conn:
-        tx_count = conn.execute("SELECT COUNT(*) FROM transactions;").fetchone()[0]
-        budget_count = conn.execute("SELECT COUNT(*) FROM budgets;").fetchone()[0]
-        settings_count = conn.execute("SELECT COUNT(*) FROM settings;").fetchone()[0]
-        date_bounds = conn.execute(
-            "SELECT MIN(date) AS min_d, MAX(date) AS max_d FROM transactions;"
-        ).fetchone()
+        b_row = _query_one(
+            conn,
+            is_pg,
+            "SELECT COUNT(*) AS cnt FROM budgets WHERE user_id = ?;",
+            (uid,),
+        )
+        s_row = _query_one(
+            conn,
+            is_pg,
+            "SELECT COUNT(*) AS cnt FROM user_settings WHERE user_id = ?;",
+            (uid,),
+        )
+        bounds = _query_one(
+            conn,
+            is_pg,
+            "SELECT MIN(date) AS min_d, MAX(date) AS max_d FROM transactions WHERE user_id = ?;",
+            (uid,),
+        )
 
     return {
-        "db_path": abs_path,
-        "size_kb": round(size_bytes / 1024, 2),
-        "transaction_count": int(tx_count),
-        "budget_count": int(budget_count),
-        "settings_count": int(settings_count),
-        "earliest_transaction": date_bounds["min_d"] if date_bounds else None,
-        "latest_transaction": date_bounds["max_d"] if date_bounds else None,
+        "backend": backend_info["backend"],
+        "backend_label": backend_info["label"],
+        "is_production": backend_info["is_production"],
+        "db_location": location_label,
+        "size_kb": size_kb,
+        "transaction_count": int(tx_row["cnt"]) if tx_row else 0,
+        "budget_count": int(b_row["cnt"]) if b_row else 0,
+        "settings_count": int(s_row["cnt"]) if s_row else 0,
+        "earliest_transaction": bounds["min_d"] if bounds else None,
+        "latest_transaction": bounds["max_d"] if bounds else None,
     }
